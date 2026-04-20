@@ -16,6 +16,34 @@
 #pragma once
 
 namespace cuco::detail {
+
+// =============================================================================
+// [cuDF groupby/SUM call-graph] SLOT INITIALIZATION FUNCTOR
+// =============================================================================
+// This functor is the GPU-side work unit for clearing a cuco::static_set.
+//
+// CALL CHAIN (cuDF hash groupby → cuco → CUB):
+//
+//   cudf::groupby_hash::compute_groupby()           [compute_groupby.cu]
+//     └─ cuco::static_set<...> set{num_keys*2, ...} [constructor]
+//          └─ open_addressing_impl::clear_async(stream)    [open_addressing_impl.cuh]
+//               └─ storage_.initialize_async(empty_sentinel, stream)
+//                    └─ cub::DeviceFor::Bulk(storage_data, capacity, initialize_functor)
+//                         └─ cub::detail::for_each::static_kernel<initialize_functor>
+//                              └─ initialize_functor::operator()(idx)  ← THIS STRUCT
+//
+// NSIGHT SYSTEMS OBSERVATION:
+//   Kernel: cub::detail::for_each::static_kernel<..., cuco::detail::initialize_functor<long,int>>
+//   Duration: ~4.048 ms  (most expensive single step in the groupby kernel sequence)
+//   Purpose:  Writes CUDF_SIZE_TYPE_SENTINEL (=2^31-1) into every slot of the hash table.
+//             The hash table is allocated at 2× num_input_rows to keep load factor ≤50%.
+//             All slots must be pre-filled so that probing threads can distinguish
+//             empty slots (sentinel value) from occupied ones.
+//
+// NOTE: `SizeType` is `cuco::detail::index_type` (int64_t in current builds).
+//       `T` is the slot type — for cuDF this is an int32 row-index.
+// =============================================================================
+
 /**
  * @brief Functor for initializing device memory with a given value
  *
@@ -37,6 +65,9 @@ struct initialize_functor {
 
   /**
    * @brief Device function to initialize memory at given index
+   *
+   * Writes `_key` (the empty-slot sentinel) into slot `idx`.
+   * Called by CUB DeviceFor — one thread per slot, no synchronization needed.
    *
    * @param idx Index into device memory
    */

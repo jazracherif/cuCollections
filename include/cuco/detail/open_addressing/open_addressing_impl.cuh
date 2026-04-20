@@ -241,6 +241,30 @@ class open_addressing_impl {
    * @brief Asynchronously erases all elements from the container. After this call, `size()` returns
    * zero. Invalidates any references, pointers, or iterators referring to contained elements.
    *
+   * [cuDF groupby/SUM call-graph] HASH TABLE CONSTRUCTION — SLOT INITIALIZATION
+   * ─────────────────────────────────────────────────────────────────────────────
+   * Entry point called by ALL THREE cuco::static_set constructors as their final step.
+   *
+   * CALL CHAIN:
+   *   cudf::groupby_hash::compute_groupby()
+   *     └─ cuco::static_set{capacity=num_rows*2, empty_key=SENTINEL, ...}  [constructor]
+   *          └─ open_addressing_impl(ctor) → this->clear_async(stream)  ← HERE
+   *               └─ storage_.initialize_async(empty_slot_sentinel_, stream)
+   *                    └─ bucket_storage::initialize_async(value, stream)
+   *                         └─ cub::DeviceFor::Bulk(data, capacity, initialize_functor{data, sentinel})
+   *                              └─ GPU KERNEL: cub::detail::for_each::static_kernel
+   *                                             <initialize_functor<int64_t, int32_t>>
+   *
+   * NSIGHT OBSERVATION:
+   *   Kernel: cub::detail::for_each::static_kernel<..., cuco::detail::initialize_functor<long,int>>
+   *   Duration: ~4.048 ms  — the MOST EXPENSIVE single step in the entire groupby phase.
+   *   All (capacity = 2 × num_input_rows) slots written to empty_slot_sentinel in parallel.
+   *
+   * WHY async vs sync:
+   *   clear_async() (this function): enqueues GPU work and returns immediately — no host sync.
+   *   clear()      (sync variant):   calls storage_.initialize() which blocks until done.
+   *   Constructors always use clear_async() so the subsequent insert_async() can pipeline.
+   *
    * @param stream CUDA stream this operation is executed in
    */
   void clear_async(cuda::stream_ref stream) noexcept
@@ -825,6 +849,47 @@ class open_addressing_impl {
    * @note Behavior is undefined if the range beginning at `output_begin` is smaller than the return
    * value of `size()`.
    *
+   * [cuDF groupby/SUM call-graph] UNIQUE KEY EXTRACTION
+   * ─────────────────────────────────────────────────────
+   * Called by cuDF after mapping_indices_kernel finishes, to extract the
+   * set of unique row-indices that form the output groups.
+   *
+   * CALL CHAIN:
+   *   cudf::groupby_hash::extract_populated_keys(set, num_keys, stream)  [compute_groupby.cu]
+   *     └─ cuco::static_set::retrieve_all(output.begin(), stream)        [static_set.inl]
+   *          └─ open_addressing_impl::retrieve_all(output_begin, stream) ← HERE
+   *               │
+   *               ├─ Build input iterator:
+   *               │    thrust::transform_iterator(
+   *               │        counting_iterator{offset},             ← slot indices 0..capacity
+   *               │        get_slot<has_payload, storage_ref>{}   ← maps index → slot value
+   *               │    )
+   *               │
+   *               ├─ Build predicate:
+   *               │    slot_is_filled{empty_sentinel, erased_sentinel}
+   *               │    Returns true iff slot key ≠ empty_sentinel AND ≠ erased_sentinel
+   *               │
+   *               ├─ [PASS 1] cub::DeviceSelect::If(nullptr, &temp_storage_bytes, ...)
+   *               │    → DRY RUN: measures scratch memory needed, launches NO kernel.
+   *               │
+   *               └─ [PASS 2] cub::DeviceSelect::If(d_temp_storage, ..., is_filled, stream)
+   *                    NSIGHT: DeviceCompactInitKernel   ← initialises per-tile prefix-sum
+   *                    NSIGHT: DeviceSelectSweepKernel   ← stream-compaction sweep
+   *                    → copies all filled slot values to output_begin[0..h_num_out)
+   *                    → writes count to d_num_out (then DtoH memcpy → h_num_out)
+   *
+   * NSIGHT OBSERVATIONS (after mapping_indices_kernel):
+   *   1. cub::detail::scan::DeviceCompactInitKernel<...>          — scratch init
+   *   2. cub::detail::select::DeviceSelectSweepKernel<
+   *          transform_iterator<get_slot<false,storage_ref>, counting_iter>,
+   *          slot_is_filled<false, int64_t>>                       — compaction
+   *   3. Memcpy DtoH  → reads h_num_out (number of unique keys found)
+   *
+   * STRIDE NOTE:
+   *   The loop over `offset` in steps of INT32_MAX exists to work around a CUB
+   *   limitation (cccl#1422) where DeviceSelect::If takes an int32 count.
+   *   For typical cuDF groupby sizes (< 2^31 rows) only one iteration runs.
+   *
    * @tparam OutputIt Device accessible random access output iterator whose `value_type` is
    * convertible from the container's `value_type`
    *
@@ -852,14 +917,17 @@ class open_addressing_impl {
          offset += stride) {
       auto const num_items =
         std::min(static_cast<cuco::detail::index_type>(this->capacity()) - offset, stride);
+      // [cuDF groupby] Build transform_iterator: slot_index → slot_value (via get_slot)
       auto const begin = thrust::make_transform_iterator(
         thrust::counting_iterator{static_cast<size_type>(offset)},
         detail::open_addressing_ns::get_slot<has_payload, storage_ref_type>(this->storage_ref()));
+      // [cuDF groupby] Predicate: returns true only for slots holding real keys (≠ empty_sentinel)
       auto const is_filled = detail::open_addressing_ns::slot_is_filled<has_payload, key_type>{
         this->empty_key_sentinel(), this->erased_key_sentinel()};
 
       std::size_t temp_storage_bytes = 0;
 
+      // [cuDF groupby] PASS 1 — dry run to query required scratch memory (launches no kernels)
       CUCO_CUDA_TRY(cub::DeviceSelect::If(nullptr,
                                           temp_storage_bytes,
                                           begin,
@@ -872,6 +940,7 @@ class open_addressing_impl {
       // Allocate temporary storage
       auto d_temp_storage = temp_allocator.allocate(temp_storage_bytes, stream);
 
+      // [cuDF groupby] PASS 2 — actual compaction kernels (NSIGHT: DeviceCompactInitKernel + DeviceSelectSweepKernel)
       CUCO_CUDA_TRY(cub::DeviceSelect::If(d_temp_storage,
                                           temp_storage_bytes,
                                           begin,

@@ -20,10 +20,41 @@
 
 #include <cuda/std/tuple>
 
+// =============================================================================
+// [cuDF groupby/SUM call-graph] SLOT ACCESS & FILTER FUNCTORS
+// =============================================================================
+// These two functors are the predicates/transformers used inside
+// `retrieve_all()` to enumerate only the populated slots in the hash table.
+//
+// CALL CHAIN (extract_populated_keys → retrieve_all → DeviceSelect):
+//
+//   cudf::groupby_hash::extract_populated_keys()          [compute_groupby.cu]
+//     └─ cuco::static_set::retrieve_all(output_begin, stream)  [static_set.inl]
+//          └─ open_addressing_impl::retrieve_all(output_begin, stream) [open_addressing_impl.cuh]
+//               └─ cub::DeviceSelect::If(
+//                      begin  = thrust::transform_iterator(counting_iter, get_slot{...}),
+//                      is_filled = slot_is_filled{empty_sentinel, erased_sentinel}
+//                  )
+//                    NSIGHT: DeviceCompactInitKernel   (device-wide prefix-sum scratch init)
+//                    NSIGHT: DeviceSelectSweepKernel   (stream-compaction: keeps filled slots)
+//
+// NSIGHT SYSTEMS OBSERVATION (retrieve_all → cub::DeviceSelect::If):
+//   Kernel 1: cub::detail::scan::DeviceCompactInitKernel<...>
+//   Kernel 2: cub::detail::select::DeviceSelectSweepKernel<
+//                 thrust::transform_iterator<get_slot<false,storage_ref>, counting_iter>,
+//                 slot_is_filled<false, long>>
+//   Combined purpose: copy every slot whose key ≠ empty_sentinel and ≠ erased_sentinel
+//                     to a contiguous output buffer; write occupied count to d_num_out.
+//   After this, a DtoH memcpy reads `h_num_out` to know how many unique keys were found.
+// =============================================================================
+
 namespace cuco::detail::open_addressing_ns {
 
 /**
  * @brief Device functor returning the content of the slot indexed by `idx`
+ *
+ * Used as the `UnaryOp` of a `thrust::transform_iterator` passed to `cub::DeviceSelect::If`
+ * inside `retrieve_all()`.  Maps a flat slot index → the key (or key+value pair) stored there.
  *
  * @tparam HasPayload Flag indicating whether the slot contains a payload
  * @tparam StorageRef Storage ref type
@@ -42,6 +73,10 @@ struct get_slot {
   /**
    * @brief Accesses the slot content with the given index.
    *
+   * Returns the raw value stored at physical slot `idx`.  For a set (no payload)
+   * this is just the key; for a map it returns a cuda::std::tuple{key, value}.
+   * Called once per slot by the CUB sweep kernel during `retrieve_all`.
+   *
    * @param idx The slot index
    * @return The slot content
    */
@@ -58,6 +93,15 @@ struct get_slot {
 
 /**
  * @brief Device functor returning whether the given slot is filled
+ *
+ * This is the `SelectOp` (predicate) supplied to `cub::DeviceSelect::If` inside
+ * `retrieve_all()`.  Returns `true` when the slot's key is neither the
+ * empty-slot sentinel nor the erased-slot sentinel — i.e., the slot holds a
+ * real inserted key.
+ *
+ * For cuDF hash groupby the empty sentinel is `CUDF_SIZE_TYPE_SENTINEL` (INT32_MAX).
+ * There is no erased sentinel so `erased_sentinel_` is set to the same value,
+ * meaning the erased check always returns false and only the empty check matters.
  *
  * @tparam HasPayload Flag indicating whether the slot contains a payload
  * @tparam T The slot key type
